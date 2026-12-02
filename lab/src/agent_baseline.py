@@ -4,7 +4,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from config import LabConfig, load_config
-from memory_store import estimate_tokens
+from memory_store import compose_offline_answer, estimate_tokens, extract_profile_updates, merge_facts
 from model_provider import build_chat_model
 
 
@@ -46,15 +46,21 @@ class BaselineAgent:
         - có thể thêm key khác, ví dụ `"prompt_tokens"`, `"mode"`
         """
 
-        raise NotImplementedError
+        if self.langchain_agent is not None and not self.force_offline:
+            raise NotImplementedError("Live mode is a bonus and is not implemented.")
+        return self._reply_offline(thread_id, message)
 
     def token_usage(self, thread_id: str) -> int:
-        # TODO CP2: return cumulative agent token count for one thread.
-        raise NotImplementedError
+        """Tổng token user + assistant của thread (mỗi message đếm đúng một lần)."""
+
+        session = self.sessions.get(thread_id)
+        return session.token_usage if session else 0
 
     def prompt_token_usage(self, thread_id: str) -> int:
-        # TODO CP2: estimate how much prompt context this baseline kept processing.
-        raise NotImplementedError
+        """Tổng context đã xử lý: mỗi lượt cộng toàn bộ lịch sử thread (gồm message hiện tại)."""
+
+        session = self.sessions.get(thread_id)
+        return session.prompt_tokens_processed if session else 0
 
     def compaction_count(self, thread_id: str) -> int:
         # Baseline has no compact memory.
@@ -74,7 +80,23 @@ class BaselineAgent:
         - Never remember facts across different thread ids
         """
 
-        raise NotImplementedError
+        session = self.sessions.setdefault(thread_id, SessionState())
+        session.messages.append({"role": "user", "content": message})
+
+        # Prompt của lượt này = toàn bộ lịch sử thread, message hiện tại đã nằm trong đó (đếm 1 lần).
+        prompt_tokens = sum(estimate_tokens(m["content"]) for m in session.messages)
+        session.prompt_tokens_processed += prompt_tokens
+
+        # "Trí nhớ" của Baseline chỉ là các fact suy ra từ lịch sử của CHÍNH thread này, trên RAM.
+        thread_facts: dict[str, str] = {}
+        for item in session.messages:
+            if item["role"] == "user":
+                thread_facts = merge_facts(thread_facts, extract_profile_updates(item["content"]))
+        response = compose_offline_answer(message, thread_facts)
+
+        session.messages.append({"role": "assistant", "content": response})
+        session.token_usage += estimate_tokens(message) + estimate_tokens(response)
+        return {"response": response, "prompt_tokens": prompt_tokens, "mode": "offline"}
 
     def _maybe_build_langchain_agent(self):
         """TUỲ CHỌN (bonus live mode) — bỏ qua được nếu chỉ làm offline.
